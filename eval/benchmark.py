@@ -57,12 +57,13 @@ async def run_experiment_protocol(track_name: str, engine_type: str = "huggingfa
     print(f"Training Data: {mset.small_a.training_data}")
     print(f"================================================================================\n")
 
+    large_label = "Pythia-70M" if mset.large.hf_id == "EleutherAI/pythia-70m" else mset.large.name
     experiments = [
         {"id": "E1", "name": f"E1: Small A Solo ({mset.small_a.name})", "model_a": mset.small_a.hf_id, "model_b": mset.small_a.hf_id, "comm": False, "rounds": 1},
         {"id": "E2", "name": f"E2: Small B Solo ({mset.small_b.name})", "model_a": mset.small_b.hf_id, "model_b": mset.small_b.hf_id, "comm": False, "rounds": 1},
         {"id": "E3", "name": "E3: Small A + B (Isolated, No Communication)", "model_a": mset.small_a.hf_id, "model_b": mset.small_b.hf_id, "comm": False, "rounds": 2},
         {"id": "E4", "name": "E4: CoDraft+ (A + B Shared-Draft Collaboration)", "model_a": mset.small_a.hf_id, "model_b": mset.small_b.hf_id, "comm": True, "rounds": 3},
-        {"id": "E5", "name": f"E5: Large Model Solo ({mset.large.name})", "model_a": mset.large.hf_id, "model_b": mset.large.hf_id, "comm": False, "rounds": 1},
+        {"id": "E5", "name": f"E5: Large Model Solo ({large_label})", "model_a": mset.large.hf_id, "model_b": mset.large.hf_id, "comm": False, "rounds": 1},
     ]
 
     engine: BaseEngine

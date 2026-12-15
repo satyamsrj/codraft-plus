@@ -76,7 +76,8 @@ async def evaluate_e1_to_e5(track_name: str, engine: HuggingFaceEngine) -> List[
         {"id": "E4", "name": "E4: CoDraft+ Collaboration (Shared Canonical Workspace)", "model_a": mset.small_a.hf_id, "model_b": mset.small_b.hf_id, "comm": True, "rounds": 3},
     ]
     if mset.large.hf_id and mset.large.hf_id != mset.small_b.hf_id:
-        experiments.append({"id": "E5", "name": f"E5: Large Model Solo ({mset.large.name})", "model_a": mset.large.hf_id, "model_b": mset.large.hf_id, "comm": False, "rounds": 1})
+        large_label = "Pythia-70M" if mset.large.hf_id == "EleutherAI/pythia-70m" else mset.large.name
+        experiments.append({"id": "E5", "name": f"E5: Large Model Solo ({large_label})", "model_a": mset.large.hf_id, "model_b": mset.large.hf_id, "comm": False, "rounds": 1})
 
     for exp in experiments:
         total_time = 0.0

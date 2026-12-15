@@ -237,7 +237,7 @@ class ComprehensiveBenchmarkEvaluator:
 
     def evaluate_lm_ppl_and_bpb(self, model: str, text: str) -> Dict[str, Any]:
         loss, ppl, bpb = self.engine.compute_text_loss_and_bpb(model, text)
-        return {"loss": loss, "perplexity": ppl, "bits_per_byte": bpb}
+        return {"loss": loss, "perplexity": ppl, "bits_per_byte": bpb, "num_bytes": len(text.encode("utf-8"))}
 
     def evaluate_cola(self, model: str, items: List[Dict[str, Any]] = SET2_COLA_DATA) -> Dict[str, Any]:
         tp, tn, fp, fn = 0, 0, 0, 0
@@ -260,7 +260,7 @@ class ComprehensiveBenchmarkEvaluator:
 
         mcc = compute_mcc(tp, tn, fp, fn)
         acc = round(((tp + tn) / len(items)) * 100.0, 2)
-        return {"mcc": mcc, "accuracy": acc, "tp": tp, "tn": tn, "fp": fp, "fn": fn}
+        return {"mcc": mcc, "accuracy": acc, "tp": tp, "tn": tn, "fp": fp, "fn": fn, "total": len(items)}
 
     def evaluate_boolq(self, model: str, items: List[Dict[str, Any]] = SET2_BOOLQ_DATA) -> Dict[str, Any]:
         correct = 0

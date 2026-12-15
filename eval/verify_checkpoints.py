@@ -1,11 +1,9 @@
 import os
 import sys
 import json
+import argparse
 import torch
 from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM, AutoModelForMaskedLM
-
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-os.environ["HF_HUB_OFFLINE"] = "1"
 
 MODELS_TO_VERIFY = [
     {
@@ -66,10 +64,17 @@ MODELS_TO_VERIFY = [
     },
 ]
 
-def audit():
+def audit(offline: bool = False):
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    from codraft.engine import HuggingFaceEngine
+    HuggingFaceEngine._prepare_remote_code_environment()
+    if offline:
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        os.environ["HF_HUB_OFFLINE"] = "1"
     report = []
+    mode_label = "Offline" if offline else "Online/Cache"
     print("=" * 80)
-    print("CoDraft+ Comprehensive Offline Checkpoint Verification Audit")
+    print(f"CoDraft+ Comprehensive {mode_label} Checkpoint Verification Audit")
     print("=" * 80)
 
     for item in MODELS_TO_VERIFY:
@@ -87,8 +92,8 @@ def audit():
         }
 
         try:
-            cfg = AutoConfig.from_pretrained(m_id, local_files_only=True, trust_remote_code=True)
-            tok = AutoTokenizer.from_pretrained(m_id, local_files_only=True, trust_remote_code=True)
+            cfg = AutoConfig.from_pretrained(m_id, local_files_only=offline, trust_remote_code=True)
+            tok = AutoTokenizer.from_pretrained(m_id, local_files_only=offline, trust_remote_code=True)
             
             entry["architecture"] = cfg.architectures[0] if cfg.architectures else cfg.model_type
             entry["num_layers"] = getattr(cfg, "num_hidden_layers", getattr(cfg, "n_layer", None))
@@ -99,7 +104,8 @@ def audit():
             entry["offline_loadable"] = True
 
             # Load Causal LM
-            causal_mod = AutoModelForCausalLM.from_pretrained(m_id, local_files_only=True, trust_remote_code=True)
+            causal_mod = AutoModelForCausalLM.from_pretrained(m_id, local_files_only=offline, trust_remote_code=True)
+            HuggingFaceEngine._restore_nonpersistent_buffers(causal_mod)
             params = sum(p.numel() for p in causal_mod.parameters())
             trainable_params = sum(p.numel() for p in causal_mod.parameters() if p.requires_grad)
             entry["param_count_exact"] = params
@@ -109,6 +115,10 @@ def audit():
             # Causal Generation test
             test_prompt = "The solar system consists of"
             inputs = tok(test_prompt, return_tensors="pt")
+            if tok.eos_token_id is not None and inputs["input_ids"].shape[1] > 1 and int(inputs["input_ids"][0, -1].item()) == int(tok.eos_token_id):
+                inputs["input_ids"] = inputs["input_ids"][:, :-1]
+                if "attention_mask" in inputs:
+                    inputs["attention_mask"] = inputs["attention_mask"][:, :-1]
             with torch.no_grad():
                 gen_out = causal_mod.generate(**inputs, max_new_tokens=8, do_sample=False, use_cache=False)
                 gen_text = tok.decode(gen_out[0], skip_special_tokens=True).strip()
@@ -119,7 +129,8 @@ def audit():
             # Masked Inference test (if supported)
             if item["type"] == "gpt-bert":
                 try:
-                    masked_mod = AutoModelForMaskedLM.from_pretrained(m_id, local_files_only=True, trust_remote_code=True)
+                    masked_mod = AutoModelForMaskedLM.from_pretrained(m_id, local_files_only=offline, trust_remote_code=True)
+                    HuggingFaceEngine._restore_nonpersistent_buffers(masked_mod)
                     mask_token = tok.mask_token or "<mask>"
                     masked_prompt = f"The capital of France is {mask_token}."
                     m_inputs = tok(masked_prompt, return_tensors="pt")
@@ -150,5 +161,8 @@ def audit():
     print(f"\nAudit complete. Full JSON report saved to {out_json}")
 
 if __name__ == "__main__":
-    audit()
+    parser = argparse.ArgumentParser(description="CoDraft+ Checkpoint Verification Audit")
+    parser.add_argument("--offline", action="store_true", help="Enforce offline HF hub cache only")
+    args = parser.parse_args()
+    audit(offline=args.offline)
 

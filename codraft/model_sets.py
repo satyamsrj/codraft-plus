@@ -45,13 +45,13 @@ MODEL_SETS: Dict[str, ModelSet] = {
             role="Small B (31M refinement)"
         ),
         large=ModelMetadata(
-            name="Pythia-Custom-89M",
-            hf_id="EleutherAI/pythia-70m",  # Public baseline reference; target custom 89.12M
-            params_millions=89.12,
+            name="Pythia-70M",
+            hf_id="EleutherAI/pythia-70m",
+            params_millions=70.43,
             architecture="GPTNeoXForCausalLM",
             training_data="The Pile (300B tokens, deduplicated)",
             training_tokens="~300B",
-            role="Large Reference (2x combined size)"
+            role="Large Reference (Pythia-70M baseline)"
         ),
         combined_small_params=44.56,
         large_params=89.12,

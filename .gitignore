@@ -55,3 +55,21 @@ eval/*.json
 eval/*report*
 *.report
 *results*
+
+
+# Local documentation & markdown rule (allow ONLY README.md on GitHub)
+*.md
+!README.md
+
+# Rerun outputs, local runtime artifacts, and paper submission packages
+runs/
+docs/
+graphify-out/
+*_codraft_plus/
+stentor_tokenmonster_runtime/
+*.pdf
+*.tar.gz
+*.zip
+*.cff
+experiment_manifest.json
+update_graphify.py

@@ -84,8 +84,12 @@ class OpenAIEngine(BaseEngine):
 
 
 class HuggingFaceEngine(BaseEngine):
-    def __init__(self, device: Optional[str] = None):
+    def __init__(self, device: Optional[str] = None, force_use_cache: Optional[bool] = None, dtype: str = "fp32"):
+        if dtype not in ("fp32", "fp16"):
+            raise ValueError(f"Unsupported dtype '{dtype}'. Choose 'fp32' or 'fp16'.")
         self.device = device
+        self.force_use_cache = force_use_cache
+        self.dtype = dtype
         self._models: Dict[str, Any] = {}
         self._tokenizers: Dict[str, Any] = {}
         import torch
@@ -96,14 +100,56 @@ class HuggingFaceEngine(BaseEngine):
 
     @staticmethod
     def _prepare_remote_code_environment():
-        """Ensure tokenmonster and tempfile are available in sys.modules for remote-code tokenizers (Stentor2)."""
+        """Ensure tokenmonster, tempfile, and legacy transformers remote-code compat are prepared."""
+        import builtins
         import sys
         import tempfile
+        builtins.tempfile = tempfile
         try:
             import tokenmonster
             sys.modules["tokenmonster"] = tokenmonster
+            builtins.tokenmonster = tokenmonster
         except ImportError:
             pass
+        from transformers import PreTrainedModel
+        if hasattr(PreTrainedModel, "_finalize_model_loading") and not getattr(PreTrainedModel, "_codraft_finalize_patched", False):
+            _orig_finalize = PreTrainedModel._finalize_model_loading
+
+            @staticmethod
+            def _compat_finalize(model, load_config, loading_info):
+                if not hasattr(model, "all_tied_weights_keys"):
+                    model.all_tied_weights_keys = model.get_expanded_tied_weights_keys(all_submodels=False)
+                for attr in (
+                    "_keys_to_ignore_on_load_unexpected",
+                    "_keys_to_ignore_on_load_missing",
+                    "_keys_to_ignore_on_save",
+                    "_keep_in_fp32_modules",
+                    "_keep_in_fp32_modules_strict",
+                    "_no_split_modules",
+                    "_skip_keys_device_placement",
+                ):
+                    val = getattr(model, attr, None)
+                    if not isinstance(val, set):
+                        setattr(model, attr, set(val or []))
+                return _orig_finalize(model, load_config, loading_info)
+
+            PreTrainedModel._finalize_model_loading = _compat_finalize
+            PreTrainedModel._codraft_finalize_patched = True
+
+    @staticmethod
+    def _restore_nonpersistent_buffers(model: Any) -> None:
+        """Recompute non-persistent relative position buffers (e.g. GPT-BERT) after meta-device loading."""
+        import torch
+        for mod in model.modules():
+            if hasattr(mod, "position_indices") and hasattr(mod, "make_log_bucket_position") and hasattr(mod, "config"):
+                max_pos = int(mod.config.max_position_embeddings)
+                bucket_size = int(mod.config.position_bucket_size)
+                pos_idx = (
+                    torch.arange(max_pos, dtype=torch.long).unsqueeze(1)
+                    - torch.arange(max_pos, dtype=torch.long).unsqueeze(0)
+                )
+                pos_idx = mod.make_log_bucket_position(pos_idx, bucket_size, max_pos)
+                mod.position_indices = (bucket_size - 1 + pos_idx).to(mod.position_indices.device)
 
     def _load_model(self, model_id: str):
         if model_id in self._models:
@@ -120,14 +166,15 @@ class HuggingFaceEngine(BaseEngine):
             if tokenizer.pad_token is None:
                 tokenizer.pad_token = tokenizer.eos_token
 
-            kwargs = {"trust_remote_code": True}
-            if target_device != "cpu":
-                kwargs["torch_dtype"] = torch.float16
-
+            torch_dtype = torch.float16 if (self.dtype == "fp16" and target_device != "cpu") else torch.float32
             model = AutoModelForCausalLM.from_pretrained(
                 model_id,
-                **kwargs
-            ).to(target_device)
+                trust_remote_code=True,
+            ).to(device=target_device, dtype=torch_dtype)
+            if not hasattr(model, "generate"):
+                from transformers import GenerationMixin
+                model.__class__ = type(model.__class__.__name__, (model.__class__, GenerationMixin), {})
+            self._restore_nonpersistent_buffers(model)
             model.eval()
 
             self._models[model_id] = model
@@ -138,12 +185,23 @@ class HuggingFaceEngine(BaseEngine):
                 f"SOURCE_UNAVAILABLE: Failed to load Hugging Face model '{model_id}': {exc}"
             ) from exc
 
+    @staticmethod
+    def _get_max_pos(hf_model: Any, default: int = 1024) -> int:
+        cfg = getattr(hf_model, "config", None)
+        return int(
+            getattr(cfg, "max_position_embeddings", None)
+            or getattr(cfg, "max_sequence_length", None)
+            or getattr(cfg, "n_positions", None)
+            or default
+        )
+
     async def chat(
         self,
         model: str,
         messages: List[Dict[str, str]],
         keep_alive: Optional[str] = None,
-        temperature: float = 0.2
+        temperature: float = 0.2,
+        max_new_tokens: int = 48
     ) -> str:
         import torch
 
@@ -163,20 +221,49 @@ class HuggingFaceEngine(BaseEngine):
         prompt_parts.append("Response:\n")
         prompt = "\n\n".join(prompt_parts)
 
-        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=1024).to(target_device)
-        # Enable KV caching where supported (50x-100x acceleration on autoregressive generation)
-        supports_kv_cache = "gpt_bert" not in model.lower()
+        cfg = getattr(hf_model, "config", None)
+        max_pos = self._get_max_pos(hf_model, default=1024)
+        safe_max_length = max(64, min(1024, max_pos - max_new_tokens))
+        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=safe_max_length)
+        # Some custom tokenizers (e.g., TokenMonsterTokenizer) append eos_token_id in build_inputs_with_special_tokens,
+        # which terminates causal generation immediately unless stripped from the prompt.
+        if (
+            tokenizer.eos_token_id is not None
+            and inputs["input_ids"].shape[1] > 1
+            and int(inputs["input_ids"][0, -1].item()) == int(tokenizer.eos_token_id)
+        ):
+            inputs["input_ids"] = inputs["input_ids"][:, :-1]
+            if "attention_mask" in inputs:
+                inputs["attention_mask"] = inputs["attention_mask"][:, :-1]
+        inputs = inputs.to(target_device)
+
+        # Disable KV caching only for GPT-BERT models (hyphenated HF IDs or config.model_type)
+        model_type = getattr(cfg, "model_type", "").lower()
+        arch_name = hf_model.__class__.__name__.lower()
+        supports_kv_cache = (
+            "gpt_bert" not in model_type
+            and "gptbert" not in arch_name
+            and "gpt-bert" not in model.lower()
+            and "gpt_bert" not in model.lower()
+        )
+        use_cache = self.force_use_cache if self.force_use_cache is not None else supports_kv_cache
+
+        do_sample = temperature > 0.05
+        gen_kwargs: Dict[str, Any] = {
+            "max_new_tokens": max_new_tokens,
+            "do_sample": do_sample,
+            "repetition_penalty": 1.2,
+            "use_cache": use_cache,
+            "pad_token_id": tokenizer.pad_token_id,
+            "eos_token_id": tokenizer.eos_token_id,
+        }
+        if do_sample:
+            gen_kwargs["temperature"] = temperature
+
         with torch.no_grad():
-            output_tokens = hf_model.generate(
-                **inputs,
-                max_new_tokens=48,
-                temperature=max(0.01, temperature),
-                do_sample=(temperature > 0.05),
-                repetition_penalty=1.2,
-                use_cache=supports_kv_cache,
-                pad_token_id=tokenizer.pad_token_id,
-                eos_token_id=tokenizer.eos_token_id
-            )
+            output_tokens = hf_model.generate(**inputs, **gen_kwargs)
+        if target_device.type == "cuda":
+            torch.cuda.synchronize(target_device)
 
         gen_tokens = output_tokens[0][inputs.input_ids.shape[1]:]
         return tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
@@ -199,10 +286,18 @@ class HuggingFaceEngine(BaseEngine):
         if prefix_len >= len(full_tokens):
             return -9999.0
 
+        safe_max = min(1024, self._get_max_pos(hf_model, default=1024))
+        if len(full_tokens) > safe_max:
+            drop = len(full_tokens) - safe_max
+            full_tokens = full_tokens[drop:]
+            prefix_len = max(0, prefix_len - drop)
+
         input_ids = torch.tensor([full_tokens], dtype=torch.long, device=target_device)
         with torch.no_grad():
             outputs = hf_model(input_ids)
             logits = outputs[0] if isinstance(outputs, tuple) else outputs.logits
+        if target_device.type == "cuda":
+            torch.cuda.synchronize(target_device)
 
         shift_logits = logits[0, :-1, :]
         shift_labels = input_ids[0, 1:]
@@ -224,7 +319,8 @@ class HuggingFaceEngine(BaseEngine):
         hf_model, tokenizer = self._load_model(model)
         target_device = next(hf_model.parameters()).device
 
-        tokens = tokenizer.encode(text, add_special_tokens=False)[:max_ctx]
+        safe_max = min(max_ctx, self._get_max_pos(hf_model, default=max_ctx))
+        tokens = tokenizer.encode(text, add_special_tokens=False)[:safe_max]
         if len(tokens) < 2:
             return (0.0, 0.0, 0.0)
 
@@ -237,6 +333,8 @@ class HuggingFaceEngine(BaseEngine):
             shift_labels = input_ids[..., 1:].contiguous()
             loss_fct = torch.nn.CrossEntropyLoss()
             loss_nats = float(loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1)).item())
+        if target_device.type == "cuda":
+            torch.cuda.synchronize(target_device)
 
         ppl = float(math.exp(min(loss_nats, 100.0)))
         bpb = float((loss_nats / math.log(2.0)) * (len(tokens) / max(1, num_bytes)))
