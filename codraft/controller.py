@@ -89,7 +89,8 @@ class AdaptiveController:
         self.score_history.append(s_t)
 
         if v_t == 0.0 and current_round >= 2 and last_diff < 0.10:
-            return True, "all_claims_verified_and_stable", s_t
+            reason = "all_claims_verified_and_stable" if ledger.get_all_claims() else "stable_without_claims"
+            return True, reason, s_t
 
         if s_t < 0.20 and current_round >= 2:
             return True, f"adaptive_convergence (S_t={s_t:.2f} < 0.20)", s_t

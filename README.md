@@ -36,7 +36,7 @@ flowchart TD
     Solo --> Store["Shared Canonical Workspace (SQLite WAL + JSONL)"]
 
     FP -- "No (Iterative Collab)" --> Ctrl["AdaptiveController (Alternates Model A ↔ Model B)"]
-    Ctrl --> Pool["Interleaved Edge Model Pool (1 SLM Resident in RAM)"]
+    Ctrl --> Pool["Interleaved Edge Model Pool (Alternating Turns, Both SLMs Loaded)"]
     Pool --> Patch["4-Tier ResilientPatcher (JSON → Fenced → Brace/\\n → Heuristic)"]
     Patch --> Store
     Store --> Ledger["EvidenceLedger (Claim Extraction & Pressure V_t)"]
@@ -49,14 +49,14 @@ flowchart TD
 
 CoDraft+ is an adaptive multi-LLM collaboration framework built for resource-constrained consumer laptops and offline edge hardware (<8 GB RAM). Instead of loading massive monolithic models or exchanging verbose, multi-turn conversational transcripts, heterogeneous small language models collaboratively build, patch, and audit **one single evolving canonical draft** inside a versioned, section-addressed workspace.
 
-By interleaving model execution across turns—keeping only a single small language model resident in system memory at a time—CoDraft+ supports iterative refinement and claim auditing across complementary checkpoints while maintaining low peak memory overhead.
+CoDraft+ interleaves execution across turns, with one small language model generating at a time, to support iterative refinement and claim auditing across complementary checkpoints. Each Hugging Face model stays loaded after its first use, so peak memory covers both models in the pair.
 
 ## Cool Features of CoDraft+
 
 - [Shared Canonical Workspace](./codraft/storage.py) — Organizes evolving answers into addressable Markdown sections (`overview`, `methodology`, `limitations`, `conclusion`) with ACID versioning in SQLite `WAL` mode, append-only JSONL history, or ephemeral in-memory storage.
 - [Adaptive Collaboration Controller](./codraft/controller.py) — Routes simple queries (`C(q) < complexity_threshold`) through a single-turn fast path and scores multi-turn urgency via $S_t = 0.35\,C(q) + 0.25\,U_t + 0.25\,\Delta_{\text{diff}, t} + 0.15\,V_t$, halting cleanly on stagnation, claim convergence, or max-round budgets.
 - [4-Tier Resilient Patcher](./codraft/patcher.py) — Eliminates small-model JSON syntax crashes via a deterministic recovery cascade: (1) direct `json.loads()`, (2) Markdown ```` ```json``` ```` block extraction, (3) outermost `{...}` brace slicing with unescaped newline sanitization, and (4) heuristic prose fallback.
-- [Claim-Centric Evidence Ledger](./codraft/evidence.py) — Extracts deduplicated atomic declarative assertions (`Claim` objects), tracks per-model provenance, and computes Laplace-smoothed verification pressure $V_t$.
+- [Claim-Centric Evidence Ledger](./codraft/evidence.py) — Extracts deduplicated atomic declarative assertions (`Claim` objects), tracks per-model provenance, and computes Laplace-smoothed verification pressure $V_t$. Claims stay `unverified` until something explicitly calls `verify_claim()`; a model's self-reported confidence never verifies them.
 - [Query Domain & Complexity Analyzer](./codraft/analyzer.py) — Classifies prompts across `code`, `reasoning`, `factual`, and `general` domains to estimate round budgets and select the optimal initial specialist model.
 - [Built-in Local & OpenAI-Compatible Engines](./codraft/engine.py) — Run local models via PyTorch/`Transformers` (with automatic KV caching, CPU thread scaling, and `tokenmonster` support), local `Ollama` daemons with RAM `keep_alive` eviction, or any OpenAI-compatible HTTP endpoint.
 - [Live Hardware & Energy Profiler](./codraft/profiler.py) — Captures wall-clock latency, input/output token counts, `psutil` peak resident memory (RSS MB), CPU utilization %, and estimated energy consumption (Joules) per run.
@@ -86,7 +86,7 @@ By interleaving model execution across turns—keeping only a single small langu
 
 **Evaluation Benchmarks & Metrics (`eval/`):**
 
-- **Intrinsic Language Modeling:** The Pile (Bits-per-Byte / Perplexity), BabyLM Dev (Causal BPB & Masked Cross-Entropy), PG-19 (BPB)
+- **Intrinsic Language Modeling:** Bits-per-byte on three single-paragraph probes (an encyclopedic passage on abelian groups, a short children's story, and the opening of *Nineteen Eighty-Four*). These are illustrative passages, not corpus-level evaluations.
 - **Linguistic & Comprehension:** LAMBADA (last-word match), CoLA (Matthews Correlation Coefficient), BoolQ
 - **Zero-Shot Reasoning & Science QA:** PIQA, ARC-Challenge, WinoGrande, SciQ, OpenBookQA
 - **Collaborative Generation & Systems Profiling:** Token F1, ROUGE-L, BLEU-1, Wald 95% Confidence Intervals, Peak RSS RAM (MB), and Wall-Clock Latency (s)
@@ -98,7 +98,7 @@ This repository is organized into three core Python components and top-level rep
 - `codraft`: Core orchestration package containing `orchestrator.py`, `analyzer.py`, `controller.py`, `patcher.py`, `evidence.py`, `storage.py`, `engine.py`, `profiler.py`, `model_sets.py`, `config.py`, `types.py`, `cli.py`, and the FastAPI `server.py`.
 - `eval`: Empirical benchmarking, checkpoint verification, and subprocess-isolated runners (`benchmark.py`, `benchmark_data.py` with $N=50$ generative queries, `common_suite_data.py` with $N=100$ items per zero-shot task, `benchmark_suite.py`, `metrics.py`, `run_full_validation.py`, `run_worker.py`, and `verify_checkpoints.py`).
 - `scripts`: Reproducible SHA-256 pipeline orchestrator (`run_all.py`) and statistical aggregator (`aggregate_verified.py`) outputting verified CSVs, paired Wilcoxon tests, LaTeX tables, and PDF plots.
-- `tests`: Automated `pytest` verification suite (`test_codraft.py`) covering 12 core unit and integration tests across all modules.
+- `tests`: Automated `pytest` verification suite (`test_codraft.py`) covering 22 core unit and integration tests across all modules.
 - Root metadata: `LICENSE` (MPL-2.0) and `requirements.txt`.
 
 ## 🚀 Execution & Interfaces
@@ -119,12 +119,14 @@ CoDraft+ ships with four zero-boilerplate entrypoints for local inference, REST 
 **FastAPI Endpoints (`codraft/server.py`):**
 - `GET /health` — Active engine, storage backend, and configured specialist models
 - `POST /analyze?query=...` — Returns domain classification, complexity score $C(q)$, and routing recommendation
-- `POST /ask` — Runs async collaborative drafting (`query`, optional `session_id`, `force_rounds`, `enable_evidence`)
+- `POST /ask` — Runs async collaborative drafting (`query`, optional `session_id`, `force_rounds`, `enable_evidence`). Returns 409 if `session_id` already has a saved draft
 - `GET /draft/{session_id}` — Retrieves current canonical draft state and section map
 - `GET /history/{session_id}` — Retrieves full patch lineage and audit trail
 
 **CLI Options (`codraft/cli.py`):**
 - `--engine [huggingface|ollama|openai]` — Select inference backend
+- `--model-a <name>`, `--model-b <name>` — Choose the two models (required for `ollama` and `openai`)
+- `--base-url <url>` — Server address for `ollama` or `openai`. For `openai`, set the key in the `CODRAFT_API_KEY` environment variable
 - `--track [pythia|babylm|stentor2]` — Select registered edge model pair
 - `--rounds <int>` — Force fixed iteration rounds (e.g., for ablation controls)
 - `--storage [sqlite|memory]` — Select SQLite WAL persistence or in-memory execution
@@ -135,9 +137,9 @@ CoDraft+ ships with four zero-boilerplate entrypoints for local inference, REST 
 
 - `git clone https://github.com/satyamsrj/codraft-plus.git && cd codraft-plus` — Clone the repository locally.
 - `pip install -r requirements.txt` — Install all core runtime and evaluation dependencies (`fastapi`, `uvicorn`, `pydantic`, `httpx`, `psutil`, `pytest`, `tokenmonster`, `transformers`, `scipy`, `matplotlib`, `numpy`). Install CUDA-enabled `torch` separately if targeting GPU acceleration.
-- `python -m pytest tests/test_codraft.py -v` — Run all 12 automated unit & integration tests (zero live network or external daemon required).
+- `python -m pytest tests/test_codraft.py -v` — Run all 22 automated unit & integration tests (zero live network or external daemon required).
 - `python -m codraft.cli analyze "Compare trade-offs between Kalman filters and particle filters."` — Inspect complexity score $C(q)$, domain detection, and recommended specialist routing.
-- `python -m codraft.cli ask "Explain optical flow in autonomous navigation." --track pythia --engine huggingface` — Execute collaborative drafting locally (or switch to `--engine ollama` after `ollama pull qwen2.5:3b` and `ollama pull gemma3:1b`).
+- `python -m codraft.cli ask "Explain optical flow in autonomous navigation." --track pythia --engine huggingface` — Execute collaborative drafting locally (or, after `ollama pull qwen2.5:3b` and `ollama pull gemma3:1b`, use `--engine ollama --model-a qwen2.5:3b --model-b gemma3:1b`).
 - `uvicorn codraft.server:app --host 0.0.0.0 --port 8000` — Boot the FastAPI microservice locally.
 - `python -u eval/verify_checkpoints.py` & `python -u scripts/run_all.py --device cuda --dtype fp32 --no-skip` — Download/verify all 8 Hugging Face checkpoints (pass `--offline` once cached) and execute the full SHA-256 verified, subprocess-isolated evaluation matrix.
 
@@ -170,7 +172,7 @@ CoDraft+ operates **100% locally by default** with zero external telemetry colle
 
 Contributions, issue reports, and benchmark extensions are welcome via [GitHub Issues][issues-link] and [Pull Requests][pulls-link].
 
-- Ensure all 12 tests in `tests/test_codraft.py` pass before submitting changes.
+- Ensure all 22 tests in `tests/test_codraft.py` pass before submitting changes.
 - Preserve fail-closed error handling (`SOURCE_UNAVAILABLE` on missing engines/data) with zero synthetic fallbacks.
 - Keep runtime artifacts (`*.db`, `*.jsonl`, cache files) ignored via `.gitignore`.
 

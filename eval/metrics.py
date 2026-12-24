@@ -1,5 +1,5 @@
 import math
-from typing import Tuple, List
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 def compute_bits_per_byte(loss_nats: float, num_tokens: int, num_bytes: int) -> float:
@@ -35,6 +35,31 @@ def compute_confidence_interval_95(accuracy: float, sample_size: int) -> Tuple[f
     lower = max(0.0, (p - margin) * 100.0)
     upper = min(100.0, (p + margin) * 100.0)
     return (round(lower, 2), round(upper, 2))
+
+def compute_claim_rates(statuses: List[str]) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Computes (contradicted %, supported %) over a sample's claims.
+    Both rates are undefined (None) when no claims were extracted.
+    """
+    if not statuses:
+        return (None, None)
+    contradicted = sum(1 for s in statuses if s == "contradicted")
+    supported = sum(1 for s in statuses if s == "supported")
+    return (
+        round(contradicted / len(statuses) * 100.0, 2),
+        round(supported / len(statuses) * 100.0, 2),
+    )
+
+def collect_claim_rates(rows: List[Dict[str, Any]]) -> Tuple[List[float], List[float]]:
+    """
+    Collects per-sample (hallucination, accuracy) rates from logged rows, skipping samples without claims.
+    Filters on claims_total because older logs recorded 0% / 100% for those samples.
+    """
+    scored = [
+        r["metrics"] for r in rows
+        if r["metrics"].get("claims_total", 0) > 0 and r["metrics"].get("hallucination_rate") is not None
+    ]
+    return ([m["hallucination_rate"] for m in scored], [m["claim_accuracy"] for m in scored])
 
 def compute_lambada_last_word_match(prediction: str, ground_truth_last_word: str) -> bool:
     """

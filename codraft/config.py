@@ -10,6 +10,8 @@ class Settings(BaseModel):
     model_large: str = Field(default="")
     
     ollama_base_url: str = Field(default="http://localhost:11434")
+    openai_base_url: str = Field(default="http://localhost:8000/v1")
+    openai_api_key: str = Field(default="local", repr=False)
     
     storage_type: str = Field(default="sqlite")
     db_path: str = Field(default="codraft_workspace.db")

@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import asyncio
+import pytest
 from typing import List, Dict, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -85,6 +86,24 @@ def test_resilient_patcher_parsing():
     assert p3.operation in ["replace_all", "append"]
     assert p3.content == raw3
     assert p3.model == "test_model"
+
+@pytest.mark.parametrize("raw, content", [
+    ('Sure! {"section_id": "s", "content": "a"} Done.', "a"),
+    ('Sure! {"section_id": "s", "content": "a\nb"} Done.', "a\nb"),
+    ('Sure! {\n  "section_id": "s",\n  "content": "a\nb"\n} Done.', "a\nb"),
+    ('Sure! {\r\n"section_id": "s",\r\n"content": "a\tb\r\nc"\r\n} Done.', "a\tb\r\nc"),
+    ('Sure! {\n"section_id": "s",\n"content": "a\nC:\\\\new"\n} Done.', "a\nC:\\new"),
+])
+def test_patcher_recovers_json_inside_prose(raw, content):
+    from eval.run_worker import infer_patcher_tier
+
+    patch = ResilientPatcher.parse_patch(raw)
+    assert (patch.section_id, patch.content) == ("s", content)
+    assert infer_patcher_tier(patch.reason) == 3
+
+def test_patcher_keeps_prose_with_invalid_braces():
+    raw = "Use {curly braces}\nin the text."
+    assert ResilientPatcher.parse_patch(raw).content == raw
 
 def test_section_patch_application():
     state = DraftState(session_id="test", version=0, full_text="", sections={})
@@ -291,3 +310,141 @@ def test_sqlite_storage_persistence_and_lineage(tmp_path):
     assert "Step 2" in final_state.full_text
     assert "Step 3" in final_state.full_text
 
+
+class FixedClaimEngine(BaseEngine):
+    async def chat(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        keep_alive: Optional[str] = None,
+        temperature: float = 0.2
+    ) -> str:
+        return json.dumps({
+            "section_id": "overview",
+            "operation": "replace_all",
+            "content": "The Moon is a planet made of cheese and it has 47 suns.",
+            "reason": "Overconfident false claim",
+            "confidence": 0.99
+        })
+
+def test_self_reported_confidence_does_not_verify_claims():
+    orch = CoDraftOrchestrator(
+        storage=InMemoryStorage(),
+        engine=FixedClaimEngine(),
+        model_a="model_a",
+        model_b="model_b"
+    )
+    result = asyncio.run(orch.execute(query="Explain and compare the Moon.", force_rounds=3))
+
+    assert len(result.claims) == 1
+    assert result.claims[0].verification_status == "unverified"
+    assert "verified" not in result.terminated_reason
+
+def test_empty_ledger_is_not_reported_as_verified():
+    controller = AdaptiveController(max_rounds=4, stagnation_patience=3)
+    state = DraftState(session_id="empty", version=2, full_text="Stable text")
+    ledger = EvidenceLedger()
+
+    stop, reason, _ = controller.evaluate_stopping(2, 0.9, 0.05, state, ledger)
+    assert stop
+    assert reason == "stable_without_claims"
+
+    claim = ledger.extract_claims("The Earth is a planet with 1 moon.", source_model="m", version=1)[0]
+    ledger.verify_claim(claim.claim_id, status="verified", confidence=0.99)
+    stop, reason, _ = controller.evaluate_stopping(2, 0.9, 0.05, state, ledger)
+    assert stop
+    assert reason == "all_claims_verified_and_stable"
+
+def test_claim_rates_undefined_without_claims():
+    from eval.metrics import compute_claim_rates, collect_claim_rates
+
+    assert compute_claim_rates([]) == (None, None)
+    assert compute_claim_rates(["supported", "contradicted", "unverified", "unverified"]) == (25.0, 25.0)
+
+    # Logs written before the fix recorded 0% / 100% for samples with no claims.
+    rows = [
+        {"metrics": {"claims_total": 0, "hallucination_rate": 0.0, "claim_accuracy": 100.0}},
+        {"metrics": {"claims_total": 0, "hallucination_rate": None, "claim_accuracy": None}},
+        {"metrics": {"claims_total": 2, "hallucination_rate": 50.0, "claim_accuracy": 0.0}},
+    ]
+    assert collect_claim_rates(rows) == ([50.0], [0.0])
+
+def test_existing_session_is_not_overwritten(tmp_path):
+    from codraft.orchestrator import SessionExistsError
+
+    for storage in (InMemoryStorage(), SQLiteStorage(str(tmp_path / "s.db"), str(tmp_path / "h.jsonl"))):
+        orch = CoDraftOrchestrator(storage=storage, engine=FixedClaimEngine(), model_a="a", model_b="b")
+        first = asyncio.run(orch.execute("Explain the Moon.", session_id="s1", force_rounds=2))
+        history = storage.get_history("s1")
+
+        with pytest.raises(SessionExistsError):
+            asyncio.run(orch.execute("Another question", session_id="s1", force_rounds=1))
+
+        assert storage.get_state("s1").version == first.final_version
+        assert storage.get_history("s1") == history
+
+def test_failed_run_can_be_retried_with_same_session():
+    class OfflineEngine(BaseEngine):
+        async def chat(self, *args, **kwargs):
+            raise ConnectionError("offline")
+
+    storage = InMemoryStorage()
+    with pytest.raises(ConnectionError):
+        asyncio.run(CoDraftOrchestrator(storage=storage, engine=OfflineEngine(), model_a="a", model_b="b").execute("hi", session_id="s1"))
+    result = asyncio.run(CoDraftOrchestrator(storage=storage, engine=FixedClaimEngine(), model_a="a", model_b="b").execute("hi", session_id="s1", force_rounds=1))
+    assert result.rounds_executed == 1
+
+def test_server_rejects_existing_session(monkeypatch):
+    from fastapi.testclient import TestClient
+    from codraft.config import settings
+    monkeypatch.setattr(settings, "storage_type", "memory")
+    from codraft import server
+
+    monkeypatch.setattr(server, "orchestrator", CoDraftOrchestrator(
+        storage=InMemoryStorage(), engine=FixedClaimEngine(), model_a="a", model_b="b"
+    ))
+    client = TestClient(server.app)
+    body = {"query": "Explain the Moon.", "session_id": "s1", "force_rounds": 1}
+    assert client.post("/ask", json=body).status_code == 200
+    assert client.post("/ask", json=body).status_code == 409
+
+@pytest.mark.parametrize("engine,extra,url", [
+    ("ollama", [], "http://localhost:11434/api/chat"),
+    ("ollama", ["--base-url", "http://box:1234"], "http://box:1234/api/chat"),
+    ("openai", ["--base-url", "http://box:1234/v1"], "http://box:1234/v1/chat/completions"),
+])
+def test_cli_ask_uses_chosen_models_and_server(monkeypatch, engine, extra, url):
+    import httpx
+    from codraft import cli
+    from codraft.config import settings
+
+    monkeypatch.setattr(cli, "settings", settings)
+    for name in type(settings).model_fields:
+        monkeypatch.setattr(settings, name, getattr(settings, name))
+    monkeypatch.setenv("CODRAFT_API_KEY", "test-key")
+    seen = []
+
+    def handler(request):
+        seen.append((str(request.url), json.loads(request.content)["model"], request.headers.get("authorization")))
+        return httpx.Response(200, json={"message": {"content": "ok"}, "choices": [{"message": {"content": "ok"}}]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(handler)}))
+    monkeypatch.setattr(sys, "argv", [
+        "codraft", "ask", "Explain the Moon.", "--engine", engine, "--storage", "memory", "--rounds", "2",
+        "--model-a", "first", "--model-b", "second", *extra,
+    ])
+    cli.main()
+
+    assert {u for u, _, _ in seen} == {url}
+    assert {m for _, m, _ in seen} == {"first", "second"}
+    if engine == "openai":
+        assert seen[0][2] == "Bearer test-key"
+
+def test_cli_ask_requires_models_for_external_engines(monkeypatch):
+    from codraft import cli
+
+    monkeypatch.setattr(sys, "argv", ["codraft", "ask", "hi", "--engine", "ollama"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2

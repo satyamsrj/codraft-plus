@@ -11,6 +11,9 @@ from codraft.controller import AdaptiveController
 from codraft.engine import BaseEngine, OllamaEngine, OpenAIEngine, HuggingFaceEngine
 from codraft.profiler import ResourceProfiler
 
+class SessionExistsError(ValueError):
+    """Raised when a new run would overwrite a saved session."""
+
 class CoDraftOrchestrator:
     def __init__(
         self,
@@ -37,7 +40,7 @@ class CoDraftOrchestrator:
         elif settings.engine_type == "huggingface":
             self.engine = HuggingFaceEngine()
         elif settings.engine_type == "openai":
-            self.engine = OpenAIEngine()
+            self.engine = OpenAIEngine(base_url=settings.openai_base_url, api_key=settings.openai_api_key)
         else:
             self.engine = OllamaEngine(base_url=settings.ollama_base_url)
 
@@ -49,6 +52,9 @@ class CoDraftOrchestrator:
         enable_evidence: bool = True
     ) -> OrchestrationResult:
         sid = session_id or f"sess_{uuid.uuid4().hex[:8]}"
+        existing = self.storage.get_state(sid)
+        if existing is not None and existing.version > 0:
+            raise SessionExistsError(f"Session '{sid}' already exists. Use a new session ID.")
         profiler = ResourceProfiler()
         profiler.start()
 
@@ -126,9 +132,6 @@ class CoDraftOrchestrator:
 
             if enable_evidence:
                 ledger.extract_claims(state.full_text, source_model=current_model, version=state.version)
-                if patch.confidence and patch.confidence > 0.85:
-                    for c in ledger.get_unverified_claims():
-                        ledger.verify_claim(c.claim_id, status="verified", confidence=patch.confidence)
 
             if is_fast_path:
                 terminated_reason = f"fast_path_simple_query (C={analysis.complexity_score:.2f} < {settings.complexity_threshold})"

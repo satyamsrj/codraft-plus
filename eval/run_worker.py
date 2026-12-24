@@ -36,6 +36,7 @@ from codraft.analyzer import QueryAnalyzer
 from codraft.evidence import EvidenceLedger
 from codraft.controller import AdaptiveController
 from eval.benchmark import compute_token_f1
+from eval.metrics import compute_claim_rates
 from eval.run_full_validation import compute_rouge_l, compute_bleu_1
 from eval.benchmark_suite import ComprehensiveBenchmarkEvaluator
 from eval.benchmark_data import (
@@ -321,14 +322,8 @@ async def run_single_generative_query(
     if patch_crashes > 0 or not enable_evidence:
         hallucination_rate = None
         claim_accuracy = None
-    elif all_claims:
-        supported_cnt = sum(1 for c in all_claims if c.verification_status == "supported")
-        contradicted_cnt = sum(1 for c in all_claims if c.verification_status == "contradicted")
-        hallucination_rate = round(contradicted_cnt / len(all_claims) * 100.0, 2)
-        claim_accuracy = round(supported_cnt / len(all_claims) * 100.0, 2)
     else:
-        hallucination_rate = 0.0
-        claim_accuracy = 100.0
+        hallucination_rate, claim_accuracy = compute_claim_rates([c.verification_status for c in all_claims])
 
     return {
         "sample_id": query_item["id"],
