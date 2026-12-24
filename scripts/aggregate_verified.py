@@ -367,11 +367,12 @@ def plot_all_figures(summary: Dict[str, Any], raw_dir: Path, fig_dir: Path) -> N
     # 5. Vertically Stacked Empirical CDF + Violin Density for Single Column (fig_systems_verified.pdf)
     raw_sys_files = sorted(raw_dir.glob("systems_*.jsonl"))
     if summary["systems"] and raw_sys_files:
+        cpu_threads = next((fp.stem.rsplit("_t", 1)[1] for fp in raw_sys_files if fp.stem.startswith("systems_cpu_")), "16")
         sys_meta = [
             ("systems_cuda_kv0", "CUDA (KV=OFF)", "#7c3aed", "-"),
             ("systems_cuda_kv1", "CUDA (KV=ON)", "#ec4899", "--"),
-            ("systems_cpu_kv1_t16", "CPU-16T (KV=ON)", "#0f766e", "-"),
-            ("systems_cpu_kv0_t16", "CPU-16T (KV=OFF)", "#d97706", "-."),
+            (f"systems_cpu_kv1_t{cpu_threads}", f"CPU-{cpu_threads}T (KV=ON)", "#0f766e", "-"),
+            (f"systems_cpu_kv0_t{cpu_threads}", f"CPU-{cpu_threads}T (KV=OFF)", "#d97706", "-."),
         ]
         lat_map: Dict[str, np.ndarray] = {}
         for fp in raw_sys_files:
@@ -418,7 +419,7 @@ def plot_all_figures(summary: Dict[str, Any], raw_dir: Path, fig_dir: Path) -> N
 
         ax2.set_yticks(positions)
         ax2.set_yticklabels([lbl for _, lbl, _ in present], fontsize=8.5)
-        ax2.set_xlim(220, max(np.max(v) for v in data_arrays) + 275)
+        ax2.set_xlim(min(220, 0.9 * min(np.min(v) for v in data_arrays)), max(np.max(v) for v in data_arrays) + 275)
         ax2.set_xlabel("Wall Latency Distribution (ms)", fontsize=9.2)
         ax2.set_title("B. Latency Density & Peak Memory", fontsize=9.8)
         ax2.grid(True, axis="x", linestyle=":", alpha=0.5)
