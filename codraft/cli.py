@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import os
 from codraft.orchestrator import CoDraftOrchestrator
 from codraft.analyzer import QueryAnalyzer
 from codraft.model_sets import get_model_set, MODEL_SETS
@@ -15,6 +16,9 @@ def main():
     ask_parser.add_argument("--engine", type=str, default="huggingface", choices=["huggingface", "ollama", "openai"], help="Inference engine")
     ask_parser.add_argument("--track", type=str, default="babylm", choices=list(MODEL_SETS.keys()), help="Sub-50M Model Track")
     ask_parser.add_argument("--storage", type=str, default="sqlite", choices=["sqlite", "memory"], help="Storage backend")
+    ask_parser.add_argument("--model-a", default=None, help="First model (required for ollama and openai)")
+    ask_parser.add_argument("--model-b", default=None, help="Second model (required for ollama and openai)")
+    ask_parser.add_argument("--base-url", default=None, help="Server address for ollama or openai")
 
     analyze_parser = subparsers.add_parser("analyze", help="Analyze query complexity and recommended routing")
     analyze_parser.add_argument("query", type=str, help="Question to analyze")
@@ -39,19 +43,26 @@ def main():
         print(f"Estimated Rounds: {analysis.estimated_rounds}\n")
 
     elif args.command == "ask":
+        if args.engine != "huggingface" and not (args.model_a and args.model_b):
+            ask_parser.error(f"--engine {args.engine} needs --model-a and --model-b")
+        if args.engine == "huggingface" and args.base_url:
+            ask_parser.error("--base-url only applies to --engine ollama or openai")
         mset = get_model_set(args.track)
         settings.active_track = args.track
         settings.engine_type = args.engine
         settings.storage_type = args.storage
-        settings.model_a = mset.small_a.hf_id
-        settings.model_b = mset.small_b.hf_id
+        settings.model_a = args.model_a or mset.small_a.hf_id
+        settings.model_b = args.model_b or mset.small_b.hf_id
         settings.model_large = mset.large.hf_id
+        settings.openai_api_key = os.environ.get("CODRAFT_API_KEY", settings.openai_api_key)
+        if args.base_url:
+            setattr(settings, f"{args.engine}_base_url", args.base_url)
 
         orch = CoDraftOrchestrator(model_a=settings.model_a, model_b=settings.model_b)
 
         print(f"\n[CoDraft+] Initiating collaborative draft for query: '{args.query}'")
-        print(f"[CoDraft+] Track: {mset.family_name} | Engine: {args.engine.upper()}")
-        print(f"[CoDraft+] Small A: {mset.small_a.name} ({mset.small_a.params_millions}M) | Small B: {mset.small_b.name} ({mset.small_b.params_millions}M)")
+        print(f"[CoDraft+] Engine: {args.engine.upper()}")
+        print(f"[CoDraft+] Model A: {settings.model_a} | Model B: {settings.model_b}")
         
         async def run():
             return await orch.execute(args.query, force_rounds=args.rounds)

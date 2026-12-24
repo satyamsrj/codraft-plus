@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
-from codraft.orchestrator import CoDraftOrchestrator
+from codraft.orchestrator import CoDraftOrchestrator, SessionExistsError
 from codraft.analyzer import QueryAnalyzer
 from codraft.types import OrchestrationResult, QueryAnalysis
 from codraft.config import settings
@@ -48,6 +48,8 @@ async def ask_question(req: AskRequest):
             enable_evidence=req.enable_evidence
         )
         return result
+    except SessionExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

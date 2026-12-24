@@ -98,7 +98,7 @@ This repository is organized into three core Python components and top-level rep
 - `codraft`: Core orchestration package containing `orchestrator.py`, `analyzer.py`, `controller.py`, `patcher.py`, `evidence.py`, `storage.py`, `engine.py`, `profiler.py`, `model_sets.py`, `config.py`, `types.py`, `cli.py`, and the FastAPI `server.py`.
 - `eval`: Empirical benchmarking, checkpoint verification, and subprocess-isolated runners (`benchmark.py`, `benchmark_data.py` with $N=50$ generative queries, `common_suite_data.py` with $N=100$ items per zero-shot task, `benchmark_suite.py`, `metrics.py`, `run_full_validation.py`, `run_worker.py`, and `verify_checkpoints.py`).
 - `scripts`: Reproducible SHA-256 pipeline orchestrator (`run_all.py`) and statistical aggregator (`aggregate_verified.py`) outputting verified CSVs, paired Wilcoxon tests, LaTeX tables, and PDF plots.
-- `tests`: Automated `pytest` verification suite (`test_codraft.py`) covering 15 core unit and integration tests across all modules.
+- `tests`: Automated `pytest` verification suite (`test_codraft.py`) covering 22 core unit and integration tests across all modules.
 - Root metadata: `LICENSE` (MPL-2.0) and `requirements.txt`.
 
 ## 🚀 Execution & Interfaces
@@ -119,12 +119,14 @@ CoDraft+ ships with four zero-boilerplate entrypoints for local inference, REST 
 **FastAPI Endpoints (`codraft/server.py`):**
 - `GET /health` — Active engine, storage backend, and configured specialist models
 - `POST /analyze?query=...` — Returns domain classification, complexity score $C(q)$, and routing recommendation
-- `POST /ask` — Runs async collaborative drafting (`query`, optional `session_id`, `force_rounds`, `enable_evidence`)
+- `POST /ask` — Runs async collaborative drafting (`query`, optional `session_id`, `force_rounds`, `enable_evidence`). Returns 409 if `session_id` already has a saved draft
 - `GET /draft/{session_id}` — Retrieves current canonical draft state and section map
 - `GET /history/{session_id}` — Retrieves full patch lineage and audit trail
 
 **CLI Options (`codraft/cli.py`):**
 - `--engine [huggingface|ollama|openai]` — Select inference backend
+- `--model-a <name>`, `--model-b <name>` — Choose the two models (required for `ollama` and `openai`)
+- `--base-url <url>` — Server address for `ollama` or `openai`. For `openai`, set the key in the `CODRAFT_API_KEY` environment variable
 - `--track [pythia|babylm|stentor2]` — Select registered edge model pair
 - `--rounds <int>` — Force fixed iteration rounds (e.g., for ablation controls)
 - `--storage [sqlite|memory]` — Select SQLite WAL persistence or in-memory execution
@@ -135,9 +137,9 @@ CoDraft+ ships with four zero-boilerplate entrypoints for local inference, REST 
 
 - `git clone https://github.com/satyamsrj/codraft-plus.git && cd codraft-plus` — Clone the repository locally.
 - `pip install -r requirements.txt` — Install all core runtime and evaluation dependencies (`fastapi`, `uvicorn`, `pydantic`, `httpx`, `psutil`, `pytest`, `tokenmonster`, `transformers`, `scipy`, `matplotlib`, `numpy`). Install CUDA-enabled `torch` separately if targeting GPU acceleration.
-- `python -m pytest tests/test_codraft.py -v` — Run all 15 automated unit & integration tests (zero live network or external daemon required).
+- `python -m pytest tests/test_codraft.py -v` — Run all 22 automated unit & integration tests (zero live network or external daemon required).
 - `python -m codraft.cli analyze "Compare trade-offs between Kalman filters and particle filters."` — Inspect complexity score $C(q)$, domain detection, and recommended specialist routing.
-- `python -m codraft.cli ask "Explain optical flow in autonomous navigation." --track pythia --engine huggingface` — Execute collaborative drafting locally (or switch to `--engine ollama` after `ollama pull qwen2.5:3b` and `ollama pull gemma3:1b`).
+- `python -m codraft.cli ask "Explain optical flow in autonomous navigation." --track pythia --engine huggingface` — Execute collaborative drafting locally (or, after `ollama pull qwen2.5:3b` and `ollama pull gemma3:1b`, use `--engine ollama --model-a qwen2.5:3b --model-b gemma3:1b`).
 - `uvicorn codraft.server:app --host 0.0.0.0 --port 8000` — Boot the FastAPI microservice locally.
 - `python -u eval/verify_checkpoints.py` & `python -u scripts/run_all.py --device cuda --dtype fp32 --no-skip` — Download/verify all 8 Hugging Face checkpoints (pass `--offline` once cached) and execute the full SHA-256 verified, subprocess-isolated evaluation matrix.
 
@@ -170,7 +172,7 @@ CoDraft+ operates **100% locally by default** with zero external telemetry colle
 
 Contributions, issue reports, and benchmark extensions are welcome via [GitHub Issues][issues-link] and [Pull Requests][pulls-link].
 
-- Ensure all 15 tests in `tests/test_codraft.py` pass before submitting changes.
+- Ensure all 22 tests in `tests/test_codraft.py` pass before submitting changes.
 - Preserve fail-closed error handling (`SOURCE_UNAVAILABLE` on missing engines/data) with zero synthetic fallbacks.
 - Keep runtime artifacts (`*.db`, `*.jsonl`, cache files) ignored via `.gitignore`.
 

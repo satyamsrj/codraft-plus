@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import asyncio
+import pytest
 from typing import List, Dict, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -349,3 +350,83 @@ def test_claim_rates_undefined_without_claims():
         {"metrics": {"claims_total": 2, "hallucination_rate": 50.0, "claim_accuracy": 0.0}},
     ]
     assert collect_claim_rates(rows) == ([50.0], [0.0])
+
+def test_existing_session_is_not_overwritten(tmp_path):
+    from codraft.orchestrator import SessionExistsError
+
+    for storage in (InMemoryStorage(), SQLiteStorage(str(tmp_path / "s.db"), str(tmp_path / "h.jsonl"))):
+        orch = CoDraftOrchestrator(storage=storage, engine=FixedClaimEngine(), model_a="a", model_b="b")
+        first = asyncio.run(orch.execute("Explain the Moon.", session_id="s1", force_rounds=2))
+        history = storage.get_history("s1")
+
+        with pytest.raises(SessionExistsError):
+            asyncio.run(orch.execute("Another question", session_id="s1", force_rounds=1))
+
+        assert storage.get_state("s1").version == first.final_version
+        assert storage.get_history("s1") == history
+
+def test_failed_run_can_be_retried_with_same_session():
+    class OfflineEngine(BaseEngine):
+        async def chat(self, *args, **kwargs):
+            raise ConnectionError("offline")
+
+    storage = InMemoryStorage()
+    with pytest.raises(ConnectionError):
+        asyncio.run(CoDraftOrchestrator(storage=storage, engine=OfflineEngine(), model_a="a", model_b="b").execute("hi", session_id="s1"))
+    result = asyncio.run(CoDraftOrchestrator(storage=storage, engine=FixedClaimEngine(), model_a="a", model_b="b").execute("hi", session_id="s1", force_rounds=1))
+    assert result.rounds_executed == 1
+
+def test_server_rejects_existing_session(monkeypatch):
+    from fastapi.testclient import TestClient
+    from codraft.config import settings
+    monkeypatch.setattr(settings, "storage_type", "memory")
+    from codraft import server
+
+    monkeypatch.setattr(server, "orchestrator", CoDraftOrchestrator(
+        storage=InMemoryStorage(), engine=FixedClaimEngine(), model_a="a", model_b="b"
+    ))
+    client = TestClient(server.app)
+    body = {"query": "Explain the Moon.", "session_id": "s1", "force_rounds": 1}
+    assert client.post("/ask", json=body).status_code == 200
+    assert client.post("/ask", json=body).status_code == 409
+
+@pytest.mark.parametrize("engine,extra,url", [
+    ("ollama", [], "http://localhost:11434/api/chat"),
+    ("ollama", ["--base-url", "http://box:1234"], "http://box:1234/api/chat"),
+    ("openai", ["--base-url", "http://box:1234/v1"], "http://box:1234/v1/chat/completions"),
+])
+def test_cli_ask_uses_chosen_models_and_server(monkeypatch, engine, extra, url):
+    import httpx
+    from codraft import cli
+    from codraft.config import settings
+
+    monkeypatch.setattr(cli, "settings", settings)
+    for name in type(settings).model_fields:
+        monkeypatch.setattr(settings, name, getattr(settings, name))
+    monkeypatch.setenv("CODRAFT_API_KEY", "test-key")
+    seen = []
+
+    def handler(request):
+        seen.append((str(request.url), json.loads(request.content)["model"], request.headers.get("authorization")))
+        return httpx.Response(200, json={"message": {"content": "ok"}, "choices": [{"message": {"content": "ok"}}]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(**{**kw, "transport": httpx.MockTransport(handler)}))
+    monkeypatch.setattr(sys, "argv", [
+        "codraft", "ask", "Explain the Moon.", "--engine", engine, "--storage", "memory", "--rounds", "2",
+        "--model-a", "first", "--model-b", "second", *extra,
+    ])
+    cli.main()
+
+    assert {u for u, _, _ in seen} == {url}
+    assert {m for _, m, _ in seen} == {"first", "second"}
+    if engine == "openai":
+        assert seen[0][2] == "Bearer test-key"
+
+def test_cli_ask_requires_models_for_external_engines(monkeypatch):
+    from codraft import cli
+
+    monkeypatch.setattr(sys, "argv", ["codraft", "ask", "hi", "--engine", "ollama"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
