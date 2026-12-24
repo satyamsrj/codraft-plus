@@ -87,6 +87,24 @@ def test_resilient_patcher_parsing():
     assert p3.content == raw3
     assert p3.model == "test_model"
 
+@pytest.mark.parametrize("raw, content", [
+    ('Sure! {"section_id": "s", "content": "a"} Done.', "a"),
+    ('Sure! {"section_id": "s", "content": "a\nb"} Done.', "a\nb"),
+    ('Sure! {\n  "section_id": "s",\n  "content": "a\nb"\n} Done.', "a\nb"),
+    ('Sure! {\r\n"section_id": "s",\r\n"content": "a\tb\r\nc"\r\n} Done.', "a\tb\r\nc"),
+    ('Sure! {\n"section_id": "s",\n"content": "a\nC:\\\\new"\n} Done.', "a\nC:\\new"),
+])
+def test_patcher_recovers_json_inside_prose(raw, content):
+    from eval.run_worker import infer_patcher_tier
+
+    patch = ResilientPatcher.parse_patch(raw)
+    assert (patch.section_id, patch.content) == ("s", content)
+    assert infer_patcher_tier(patch.reason) == 3
+
+def test_patcher_keeps_prose_with_invalid_braces():
+    raw = "Use {curly braces}\nin the text."
+    assert ResilientPatcher.parse_patch(raw).content == raw
+
 def test_section_patch_application():
     state = DraftState(session_id="test", version=0, full_text="", sections={})
     patch1 = PatchOperation(

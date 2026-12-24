@@ -57,13 +57,13 @@ class ResilientPatcher:
                     )
             except Exception:
                 try:
-                    sanitized = re.sub(r'(?<!\\)\n', r'\\n', substr)
-                    data = json.loads(sanitized)
+                    # strict=False accepts raw line breaks inside JSON strings
+                    data = json.loads(substr, strict=False)
                     if isinstance(data, dict) and "content" in data:
                         return PatchOperation(
                             section_id=str(data.get("section_id", "body")),
                             operation=data.get("operation", "update"),
-                            content=str(data.get("content", "")).replace('\\n', '\n'),
+                            content=str(data.get("content", "")),
                             reason=str(data.get("reason", "Sanitized newline JSON")),
                             model=data.get("model", fallback_model),
                             confidence=float(data.get("confidence", 0.7))
