@@ -126,9 +126,6 @@ class CoDraftOrchestrator:
 
             if enable_evidence:
                 ledger.extract_claims(state.full_text, source_model=current_model, version=state.version)
-                if patch.confidence and patch.confidence > 0.85:
-                    for c in ledger.get_unverified_claims():
-                        ledger.verify_claim(c.claim_id, status="verified", confidence=patch.confidence)
 
             if is_fast_path:
                 terminated_reason = f"fast_path_simple_query (C={analysis.complexity_score:.2f} < {settings.complexity_threshold})"

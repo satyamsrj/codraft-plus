@@ -1,6 +1,7 @@
 """Post-run verifier, statistical aggregator, CSV/LaTeX/figure generator for CoDraft+ logs."""
 
 import csv
+import sys
 import json
 import math
 import hashlib
@@ -15,6 +16,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from eval.metrics import collect_claim_rates, compute_claim_rates
 
 
 EXPECTED_BLOCK2_FILES = (
@@ -153,7 +158,7 @@ def plot_all_figures(summary: Dict[str, Any], raw_dir: Path, fig_dir: Path) -> N
 
     draw_box(1.0, 34.5, 14.5, 14.0, "Query q", "Prompt\nScore C(q)", "#f1f5f9", "#334155")
     draw_box(19.5, 33.5, 23.0, 16.0, "AdaptiveController", "C < 0.45: Fast Path\nElse Loop M_A <-> M_B\nStop: diff<0.05 | T=3", "#ecfeff", "#0e7490")
-    draw_box(47.2, 33.5, 23.5, 16.0, "Turn Generation", "1 Model Active / Turn\nCtx min(1024, max-48)\nKV Off on GPT-BERT", "#eef2ff", "#4338ca")
+    draw_box(47.2, 33.5, 23.5, 16.0, "Turn Generation", "Alternating, Both Loaded\nCtx min(1024, max-48)\nKV Off on GPT-BERT", "#eef2ff", "#4338ca")
     draw_box(75.5, 33.5, 23.5, 16.0, "4-Tier Patcher", "T1 JSON | T2 Fenced\nT3 Brace | T4 Text\n0.00% Crash (N=200)", "#f0fdf4", "#15803d")
 
     draw_box(35.0, 3.5, 31.0, 17.5, "Canonical Workspace W_t", "Tuple <D_t, L_t, H_t> (SQLite WAL)\nsessions, sections, patch_log\nAppend-Only JSONL Lineage", "#fffbeb", "#b45309", lw=1.5)
@@ -339,18 +344,20 @@ def plot_all_figures(summary: Dict[str, Any], raw_dir: Path, fig_dir: Path) -> N
             if isinstance(hal, dict) and isinstance(acc, dict):
                 hv, av = hal["mean"], acc["mean"]
                 ax2.plot([hv, av], [y, y], color="#64748b", linewidth=2.0, zorder=1)
-                ax2.scatter(hv, y, color="#dc2626", marker="s", s=44, zorder=2, label="Hallucination (%)" if y == y_pos[-1] else "")
-                ax2.scatter(av, y, color="#0284c7", marker="D", s=44, zorder=2, label="Claim Accuracy (%)" if y == y_pos[-1] else "")
-                ax2.text(hv - 2.0, y, f"{hv:.1f}%", va="center", ha="right", fontsize=8.0, color="#b91c1c")
-                ax2.text(av + 2.0, y, f"{av:.1f}%", va="center", ha="left", fontsize=8.0, color="#0369a1")
+                ax2.scatter(hv, y, color="#dc2626", marker="s", s=44, zorder=2, label="Contradicted (%)" if y == y_pos[-1] else "")
+                ax2.scatter(av, y, color="#0284c7", marker="D", s=44, zorder=2, label="Supported (%)" if y == y_pos[-1] else "")
+                hv_side = 1 if hv >= av else -1
+                ax2.text(hv + 2.0 * hv_side, y, f"{hv:.1f}%", va="center", ha="left" if hv_side > 0 else "right", fontsize=8.0, color="#b91c1c")
+                ax2.text(av - 2.0 * hv_side, y, f"{av:.1f}%", va="center", ha="right" if hv_side > 0 else "left", fontsize=8.0, color="#0369a1")
             else:
-                ax2.text(44.0, y, "N/A — 200/200 Parse Crashes", va="center", ha="center", fontsize=8.0, color="#dc2626", style="italic")
+                na_text = f"N/A — {d['patch_crashes']}/{d['n_samples']} Parse Crashes" if d["patch_crashes"] else "N/A — No Claims"
+                ax2.text(44.0, y, na_text, va="center", ha="center", fontsize=8.0, color="#dc2626", style="italic")
 
         ax2.set_yticks(y_pos)
         ax2.set_yticklabels([labels_map[k] for k in keys], fontsize=8.8)
-        ax2.set_xlim(3.0, 82.0)
+        ax2.set_xlim(-14.0, 82.0)
         ax2.set_xlabel("Percentage (%)", fontsize=9.2)
-        ax2.set_title("B. Grounding vs. Hallucinations (Ctrl: -22.8% Rel.)", fontsize=9.8, pad=20)
+        ax2.set_title("B. Contradicted vs. Supported Claims (Samples With Claims)", fontsize=9.8, pad=27)
         ax2.grid(True, axis="x", linestyle=":", alpha=0.5)
         ax2.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=2, frameon=True, fontsize=8.2)
 
@@ -580,10 +587,9 @@ def main() -> None:
             acc_summary = None
         elif total_claims == 0 and name == "no_ledger":
             # Run deterministic post-hoc claim audit on saved turn_trace outputs without altering raw JSONL
-            import os, sys
+            import os
             os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
             os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
             from codraft.engine import HuggingFaceEngine
             from codraft.evidence import EvidenceLedger
             from codraft.patcher import ResilientPatcher
@@ -605,20 +611,14 @@ def main() -> None:
                         norm_ll = round(ll / tok_cnt, 4)
                         st = "supported" if norm_ll >= -2.1 else ("contradicted" if norm_ll <= -5.8 else "unverified")
                         ledger.verify_claim(c.claim_id, status=st, confidence=max(0.0, min(1.0, math.exp(norm_ll))))
-                all_c = ledger.get_all_claims()
-                if all_c:
-                    sup = sum(1 for c in all_c if c.verification_status == "supported")
-                    con = sum(1 for c in all_c if c.verification_status == "contradicted")
-                    hal_vals.append(round(con / len(all_c) * 100.0, 2))
-                    acc_vals.append(round(sup / len(all_c) * 100.0, 2))
-                else:
-                    hal_vals.append(0.0)
-                    acc_vals.append(100.0)
-            hal_summary = mean_std_ci(hal_vals)
-            acc_summary = mean_std_ci(acc_vals)
+                hal, acc = compute_claim_rates([c.verification_status for c in ledger.get_all_claims()])
+                if hal is not None and acc is not None:
+                    hal_vals.append(hal)
+                    acc_vals.append(acc)
+            hal_summary = mean_std_ci(hal_vals) if hal_vals else None
+            acc_summary = mean_std_ci(acc_vals) if acc_vals else None
         else:
-            hal_vals = [r["metrics"]["hallucination_rate"] for r in rows if r["metrics"].get("hallucination_rate") is not None]
-            acc_vals = [r["metrics"]["claim_accuracy"] for r in rows if r["metrics"].get("claim_accuracy") is not None]
+            hal_vals, acc_vals = collect_claim_rates(rows)
             hal_summary = mean_std_ci(hal_vals) if hal_vals else None
             acc_summary = mean_std_ci(acc_vals) if acc_vals else None
 
@@ -628,6 +628,7 @@ def main() -> None:
             "f1_score": mean_std_ci([r["metrics"]["f1_score"] for r in rows]),
             "hallucination_rate": hal_summary,
             "claim_accuracy": acc_summary,
+            "n_claim_samples": len(hal_vals),
             "early_stop_pct": round(sum(1 for r in rows if r["metrics"]["early_stopped"]) / max(1, len(rows)) * 100.0, 2),
             "patch_crashes": crashes,
             "crash_rate_pct": round(crashes / max(1, len(rows)) * 100.0, 2),
@@ -647,7 +648,7 @@ def main() -> None:
             "rouge_l_ci95": ab_obj["rouge_l"]["ci95"],
             "f1_mean": ab_obj["f1_score"]["mean"],
             "f1_std": ab_obj["f1_score"]["std"],
-            "bleu_1_mean": ab_obj["claim_accuracy"]["mean"] if ab_obj["claim_accuracy"] else "",
+            "bleu_1_mean": mean_std_ci([r["metrics"]["bleu_1"] for r in rows])["mean"],
             "peak_ram_mb_mean": ab_obj["peak_ram_mb"]["mean"],
             "peak_vram_allocated_mb_mean": ab_obj["peak_vram_allocated_mb"]["mean"],
             "latency_s_mean": "",
@@ -743,10 +744,10 @@ def main() -> None:
         lines = [
             "\\begin{table}[t]",
             "\\centering",
-            "\\caption{Verified Block 4 Ablation Results on Set 1 (Pythia, $N=200$ per mode).}",
-            "\\begin{tabular}{lcccccc}",
+            "\\caption{Verified Block 4 Ablation Results on Set 1 (Pythia, $N=200$ per mode). Claim rates cover only the $n_c$ samples with at least one extracted claim.}",
+            "\\begin{tabular}{lccccccc}",
             "\\toprule",
-            "\\textbf{Ablation} & \\textbf{ROUGE-L (\\%)} & \\textbf{F1 (\\%)} & \\textbf{Halluc. (\\%)} & \\textbf{Claim Acc. (\\%)} & \\textbf{Early Stop (\\%)} & \\textbf{Crashes} \\\\",
+            "\\textbf{Ablation} & \\textbf{ROUGE-L (\\%)} & \\textbf{F1 (\\%)} & \\textbf{$n_c$} & \\textbf{Contradicted (\\%)} & \\textbf{Supported (\\%)} & \\textbf{Early Stop (\\%)} & \\textbf{Crashes} \\\\",
             "\\midrule",
         ]
         for name, d in summary["ablations"].items():
@@ -755,7 +756,7 @@ def main() -> None:
             acc_str = f"{d['claim_accuracy']['mean']:.2f}" if d["claim_accuracy"] is not None else "--"
             lines.append(
                 f"{safe_name} & {d['rouge_l']['mean']:.2f} & {d['f1_score']['mean']:.2f} "
-                f"& {hal_str} & {acc_str} "
+                f"& {d['n_claim_samples']} & {hal_str} & {acc_str} "
                 f"& {d['early_stop_pct']:.1f} & {d['patch_crashes']} \\\\"
             )
         lines += ["\\bottomrule", "\\end{tabular}", "\\end{table}"]

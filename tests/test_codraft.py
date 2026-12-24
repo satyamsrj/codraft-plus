@@ -291,3 +291,61 @@ def test_sqlite_storage_persistence_and_lineage(tmp_path):
     assert "Step 2" in final_state.full_text
     assert "Step 3" in final_state.full_text
 
+
+class FixedClaimEngine(BaseEngine):
+    async def chat(
+        self,
+        model: str,
+        messages: List[Dict[str, str]],
+        keep_alive: Optional[str] = None,
+        temperature: float = 0.2
+    ) -> str:
+        return json.dumps({
+            "section_id": "overview",
+            "operation": "replace_all",
+            "content": "The Moon is a planet made of cheese and it has 47 suns.",
+            "reason": "Overconfident false claim",
+            "confidence": 0.99
+        })
+
+def test_self_reported_confidence_does_not_verify_claims():
+    orch = CoDraftOrchestrator(
+        storage=InMemoryStorage(),
+        engine=FixedClaimEngine(),
+        model_a="model_a",
+        model_b="model_b"
+    )
+    result = asyncio.run(orch.execute(query="Explain and compare the Moon.", force_rounds=3))
+
+    assert len(result.claims) == 1
+    assert result.claims[0].verification_status == "unverified"
+    assert "verified" not in result.terminated_reason
+
+def test_empty_ledger_is_not_reported_as_verified():
+    controller = AdaptiveController(max_rounds=4, stagnation_patience=3)
+    state = DraftState(session_id="empty", version=2, full_text="Stable text")
+    ledger = EvidenceLedger()
+
+    stop, reason, _ = controller.evaluate_stopping(2, 0.9, 0.05, state, ledger)
+    assert stop
+    assert reason == "stable_without_claims"
+
+    claim = ledger.extract_claims("The Earth is a planet with 1 moon.", source_model="m", version=1)[0]
+    ledger.verify_claim(claim.claim_id, status="verified", confidence=0.99)
+    stop, reason, _ = controller.evaluate_stopping(2, 0.9, 0.05, state, ledger)
+    assert stop
+    assert reason == "all_claims_verified_and_stable"
+
+def test_claim_rates_undefined_without_claims():
+    from eval.metrics import compute_claim_rates, collect_claim_rates
+
+    assert compute_claim_rates([]) == (None, None)
+    assert compute_claim_rates(["supported", "contradicted", "unverified", "unverified"]) == (25.0, 25.0)
+
+    # Logs written before the fix recorded 0% / 100% for samples with no claims.
+    rows = [
+        {"metrics": {"claims_total": 0, "hallucination_rate": 0.0, "claim_accuracy": 100.0}},
+        {"metrics": {"claims_total": 0, "hallucination_rate": None, "claim_accuracy": None}},
+        {"metrics": {"claims_total": 2, "hallucination_rate": 50.0, "claim_accuracy": 0.0}},
+    ]
+    assert collect_claim_rates(rows) == ([50.0], [0.0])
